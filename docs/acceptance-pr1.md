@@ -75,11 +75,11 @@ License: MIT
 - **输出**:
 ```text
 MACHINES:
-NAME       STATUS    HEARTBEAT   PLATFORM        IP              ACTIVE JOBS
-ccdq       ONLINE    1s ago      linux/amd64     10.0.1.42       2
-mac-mini   ONLINE    2s ago      darwin/arm64    192.168.1.105   2
-home-pc    ONLINE    3s ago      windows/amd64   192.168.1.180   1
-macbook    OFFLINE   14m ago     darwin/arm64    192.168.1.201   1
+MACHINE    HOST                        STATUS    HEARTBEAT   PLATFORM        IP              ACTIVE JOBS
+ccdq       ccdq.local                  ONLINE    1s ago      linux/amd64     10.0.1.42       2
+mac-mini   mayingjiedeMac-mini.local   ONLINE    2s ago      darwin/arm64    192.168.1.105   2
+home-pc    DESKTOP-HOMEPC              ONLINE    3s ago      windows/amd64   192.168.1.180   1
+macbook    macbook.local               OFFLINE   14m ago     darwin/arm64    192.168.1.201   1
 
 JOBS:
 JOB ID            MACHINE    ENGINE     STATUS    PROGRESS   TITLE                      CWD
