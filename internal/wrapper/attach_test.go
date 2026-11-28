@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -1101,9 +1102,12 @@ func TestHelperPSLines(t *testing.T) {
 	os.Exit(0)
 }
 
-// TestAttachManagerPSErrorSurfaced pins issue #63: a targeted ps failure with
-// stderr output must not be silently swallowed as "no processes".
-func TestAttachManagerPSErrorSurfaced(t *testing.T) {
+// TestListWithPSErrorSurfaced pins issue #63: a targeted ps failure with
+// stderr output must propagate as an error, not be swallowed as "no
+// processes". It exercises listWithPS directly so it is meaningful on every
+// platform (the manager's allowlist path uses /proc on Linux and CIM on
+// Windows, never ps).
+func TestListWithPSErrorSurfaced(t *testing.T) {
 	restore := wrapper.SetIsolationHooksForTest(wrapper.IsolationHooks{
 		CommandContext: func(ctx context.Context, name string, args ...string) *exec.Cmd {
 			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestHelperPSFail$")
@@ -1113,11 +1117,48 @@ func TestAttachManagerPSErrorSurfaced(t *testing.T) {
 	})
 	t.Cleanup(restore)
 
+	_, err := wrapper.ListWithPSForTest(context.Background(), []int{424242})
+	if err == nil {
+		t.Fatal("ps failure with stderr was silently swallowed, want an error")
+	}
+	if !strings.Contains(err.Error(), "failed to run ps") {
+		t.Fatalf("error = %q, want it to wrap the ps failure", err)
+	}
+}
+
+// TestListWithPSAllPIDsGoneIsEmpty pins the other half of issue #63: exit 1
+// with empty stdout AND empty stderr legitimately means none of the requested
+// PIDs exist and must stay a quiet empty result.
+func TestListWithPSAllPIDsGoneIsEmpty(t *testing.T) {
+	restore := wrapper.SetIsolationHooksForTest(wrapper.IsolationHooks{
+		CommandContext: func(ctx context.Context, name string, args ...string) *exec.Cmd {
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestHelperPSGone$")
+			cmd.Env = append(os.Environ(), "AGENTPULSE_WANT_HELPER_PROCESS=1")
+			return cmd
+		},
+	})
+	t.Cleanup(restore)
+
+	procs, err := wrapper.ListWithPSForTest(context.Background(), []int{424242})
+	if err != nil {
+		t.Fatalf("all-dead PID list must not error, got %v", err)
+	}
+	if len(procs) != 0 {
+		t.Fatalf("all-dead PID list must be empty, got %d procs", len(procs))
+	}
+}
+
+// TestAttachManagerScanErrorSurfaced pins issue #63 at the manager layer: a
+// discovery error must be printed to Stderr. The lister is injected so the
+// test does not depend on which platform-specific discovery path runs.
+func TestAttachManagerScanErrorSurfaced(t *testing.T) {
 	stderr := new(bytes.Buffer)
 	mgr := wrapper.NewAttachManager(wrapper.AttachManagerConfig{
-		MachineID:      "psfail-node",
-		PIDAllowlist:   []int{424242},
-		ScanInterval:   30 * time.Millisecond,
+		MachineID:    "scanerr-node",
+		ScanInterval: 30 * time.Millisecond,
+		ProcessLister: func(ctx context.Context) ([]wrapper.ProcessInfo, error) {
+			return nil, errors.New("simulated discovery failure")
+		},
 		Agents:         []config.AgentConfig{{ID: "agy", Alias: []string{"agy"}, Enabled: boolPtr(true)}},
 		IsProcessAlive: func(int) bool { return false },
 		Stderr:         stderr,
@@ -1134,7 +1175,10 @@ func TestAttachManagerPSErrorSurfaced(t *testing.T) {
 	mgr.Stop()
 
 	if !strings.Contains(stderr.String(), "process scan error") {
-		t.Fatalf("ps failure with stderr was silently swallowed, stderr=%q", stderr.String())
+		t.Fatalf("discovery error was silently swallowed, stderr=%q", stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "simulated discovery failure") {
+		t.Fatalf("scan error must include the cause, stderr=%q", stderr.String())
 	}
 }
 
@@ -1143,5 +1187,12 @@ func TestHelperPSFail(t *testing.T) {
 		return
 	}
 	fmt.Fprint(os.Stderr, "ps: simulated failure\n")
+	os.Exit(1)
+}
+
+func TestHelperPSGone(t *testing.T) {
+	if os.Getenv("AGENTPULSE_WANT_HELPER_PROCESS") != "1" {
+		return
+	}
 	os.Exit(1)
 }
