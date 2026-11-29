@@ -1,11 +1,15 @@
 package wrapper_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -19,6 +23,25 @@ import (
 
 func boolPtr(b bool) *bool {
 	return &b
+}
+
+// lockedBuffer is a bytes.Buffer safe for concurrent Write (scan goroutine)
+// and String (test goroutine).
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 func getLastPublished(mock *mockMQTTClient, topic string) *publishedMsg {
@@ -202,6 +225,16 @@ func TestMatchAgentProcess(t *testing.T) {
 				Args: []string{"wrapper.test", "-test.run", "TestSomething"},
 			},
 			wantMatch: false,
+		},
+		{
+			name: "windows exe suffix matches agent id",
+			proc: wrapper.ProcessInfo{
+				PID:  1243,
+				PPID: 1,
+				Args: []string{"C:/bin/agy.exe", "-p", "task"},
+			},
+			wantMatch: true,
+			wantAgID:  "agy",
 		},
 	}
 
@@ -1004,4 +1037,239 @@ func TestParsePIDAllowlist(t *testing.T) {
 			}
 		}
 	}
+}
+
+// TestResolveProcessStartTimeUsesLocalZone pins issue #60 (B1): ps lstart has
+// no zone and prints local wall-clock time, so it must parse in time.Local.
+// The zone swap runs in a helper subprocess: writing the global time.Local
+// in the test process races under -race with time.Now() in goroutines left
+// over from other tests. The assertion is unchanged: local 10:00 UTC+8 must
+// resolve to 02:00 UTC.
+func TestResolveProcessStartTimeUsesLocalZone(t *testing.T) {
+	cmd := exec.CommandContext(context.Background(), os.Args[0], "-test.run=^TestHelperResolveInZone$")
+	cmd.Env = append(os.Environ(), "AGENTPULSE_WANT_HELPER_PROCESS=1")
+	out, err := cmd.Output()
+	if err != nil {
+		var ee *exec.ExitError
+		if errors.As(err, &ee) && len(ee.Stderr) > 0 {
+			t.Fatalf("zone helper failed: %v: %s", err, ee.Stderr)
+		}
+		t.Fatalf("zone helper failed: %v", err)
+	}
+	got, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(string(out)))
+	if err != nil {
+		t.Fatalf("helper output %q is not a timestamp: %v", out, err)
+	}
+	want := time.Date(2026, 11, 27, 2, 0, 0, 0, time.UTC)
+	if !got.Equal(want) {
+		t.Fatalf("ResolveProcessStartTime = %s, want %s (local 10:00 UTC+8 minus 8h)", got.Format(time.RFC3339), want.Format(time.RFC3339))
+	}
+	if got.Location() != time.UTC {
+		t.Fatalf("result location = %v, want UTC", got.Location())
+	}
+}
+
+// TestHelperResolveInZone swaps time.Local only inside this subprocess,
+// resolves the faked ps lstart, and prints the resulting instant.
+func TestHelperResolveInZone(t *testing.T) {
+	if os.Getenv("AGENTPULSE_WANT_HELPER_PROCESS") != "1" {
+		return
+	}
+	var psArgs []string
+	restore := wrapper.SetIsolationHooksForTest(wrapper.IsolationHooks{
+		CommandContext: func(ctx context.Context, name string, args ...string) *exec.Cmd {
+			if name != "ps" {
+				fmt.Fprintf(os.Stderr, "unexpected probe command %q\n", name)
+				os.Exit(2)
+			}
+			psArgs = append([]string(nil), args...)
+			// A fast native echo, not a nested test binary: the production
+			// probe allows only 1s, and a -race test binary starts slower.
+			if runtime.GOOS == "windows" {
+				return exec.CommandContext(ctx, "cmd", "/c", "echo Fri Nov 27 10:00:00 2026")
+			}
+			return exec.CommandContext(ctx, "/bin/echo", "Fri Nov 27 10:00:00 2026")
+		},
+	})
+	defer restore()
+
+	prevLocal := time.Local
+	time.Local = time.FixedZone("UTC+8", 8*3600)
+	defer func() { time.Local = prevLocal }()
+
+	got := wrapper.ResolveProcessStartTime(424242)
+	if strings.Join(psArgs, " ") != "-p 424242 -o lstart=" {
+		fmt.Fprintf(os.Stderr, "ps argv = %q, want targeted -p 424242 -o lstart=\n", psArgs)
+		os.Exit(2)
+	}
+	fmt.Println(got.Format(time.RFC3339Nano))
+	os.Exit(0)
+}
+
+// runPSScenario runs a ps-lister scenario in a helper subprocess so the test
+// process never writes the package IO seams: under -race those writes have
+// no happens-before edge with reads in log-tailer goroutines left over from
+// manager tests.
+func runPSScenario(t *testing.T, scenario string) ([]wrapper.ProcessInfo, string) {
+	t.Helper()
+	cmd := exec.CommandContext(context.Background(), os.Args[0], "-test.run=^TestHelperPSListScenarios$")
+	cmd.Env = append(os.Environ(), "AGENTPULSE_WANT_HELPER_PROCESS=1", "AGENTPULSE_PSCENARIO="+scenario)
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("ps scenario helper %q failed: %v", scenario, err)
+	}
+	var res struct {
+		Procs []wrapper.ProcessInfo
+		Err   string
+	}
+	if err := json.Unmarshal(out, &res); err != nil {
+		t.Fatalf("ps scenario helper output %q: %v", out, err)
+	}
+	return res.Procs, res.Err
+}
+
+func TestHelperPSListScenarios(t *testing.T) {
+	if os.Getenv("AGENTPULSE_WANT_HELPER_PROCESS") != "1" {
+		return
+	}
+	helpers := map[string]string{
+		"lines": "^TestHelperPSLines$",
+		"fail":  "^TestHelperPSFail$",
+		"gone":  "^TestHelperPSGone$",
+	}
+	helper, ok := helpers[os.Getenv("AGENTPULSE_PSCENARIO")]
+	if !ok {
+		os.Exit(2)
+	}
+	restore := wrapper.SetIsolationHooksForTest(wrapper.IsolationHooks{
+		CommandContext: func(ctx context.Context, name string, args ...string) *exec.Cmd {
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run="+helper)
+			cmd.Env = append(os.Environ(), "AGENTPULSE_WANT_HELPER_PROCESS=1")
+			return cmd
+		},
+	})
+	defer restore()
+
+	var procs []wrapper.ProcessInfo
+	var err error
+	if os.Getenv("AGENTPULSE_PSCENARIO") == "lines" {
+		procs, err = wrapper.DefaultProcessLister(context.Background())
+	} else {
+		procs, err = wrapper.ListWithPSForTest(context.Background(), []int{424242})
+	}
+	res := struct {
+		Procs []wrapper.ProcessInfo
+		Err   string
+	}{Procs: procs}
+	if err != nil {
+		res.Err = err.Error()
+	}
+	_ = json.NewEncoder(os.Stdout).Encode(res)
+	os.Exit(0)
+}
+
+// TestDefaultProcessListerPPIDSubstring pins issue #63: a PPID whose digits
+// occur inside the PID (e.g. PPID 1, PID 12345) must not truncate the args.
+func TestDefaultProcessListerPPIDSubstring(t *testing.T) {
+	procs, errStr := runPSScenario(t, "lines")
+	if errStr != "" {
+		t.Fatalf("DefaultProcessLister: %s", errStr)
+	}
+	if len(procs) != 2 {
+		t.Fatalf("expected 2 processes, got %d", len(procs))
+	}
+	if procs[0].PID != 12345 || procs[0].PPID != 1 {
+		t.Fatalf("first row pid/ppid = %d/%d, want 12345/1", procs[0].PID, procs[0].PPID)
+	}
+	if len(procs[0].Args) == 0 || procs[0].Args[0] != "/usr/local/bin/agy" {
+		t.Fatalf("PPID=1 inside PID=12345 truncated args: got %q, want /usr/local/bin/agy", procs[0].Args)
+	}
+	if len(procs[1].Args) == 0 || procs[1].Args[0] != "/usr/local/bin/opencode" {
+		t.Fatalf("second row args = %q, want /usr/local/bin/opencode", procs[1].Args)
+	}
+}
+
+func TestHelperPSLines(t *testing.T) {
+	if os.Getenv("AGENTPULSE_WANT_HELPER_PROCESS") != "1" {
+		return
+	}
+	fmt.Fprint(os.Stdout, "12345     1 /usr/local/bin/agy -p task\n23456     1 /usr/local/bin/opencode run\n")
+	os.Exit(0)
+}
+
+// TestListWithPSErrorSurfaced pins issue #63: a targeted ps failure with
+// stderr output must propagate as an error, not be swallowed as "no
+// processes". It exercises listWithPS directly so it is meaningful on every
+// platform (the manager's allowlist path uses /proc on Linux and CIM on
+// Windows, never ps).
+func TestListWithPSErrorSurfaced(t *testing.T) {
+	_, errStr := runPSScenario(t, "fail")
+	if errStr == "" {
+		t.Fatal("ps failure with stderr was silently swallowed, want an error")
+	}
+	if !strings.Contains(errStr, "failed to run ps") {
+		t.Fatalf("error = %q, want it to wrap the ps failure", errStr)
+	}
+}
+
+// TestListWithPSAllPIDsGoneIsEmpty pins the other half of issue #63: exit 1
+// with empty stdout AND empty stderr legitimately means none of the requested
+// PIDs exist and must stay a quiet empty result.
+func TestListWithPSAllPIDsGoneIsEmpty(t *testing.T) {
+	procs, errStr := runPSScenario(t, "gone")
+	if errStr != "" {
+		t.Fatalf("all-dead PID list must not error, got %s", errStr)
+	}
+	if len(procs) != 0 {
+		t.Fatalf("all-dead PID list must be empty, got %d procs", len(procs))
+	}
+}
+
+// TestAttachManagerScanErrorSurfaced pins issue #63 at the manager layer: a
+// discovery error must be printed to Stderr. The lister is injected so the
+// test does not depend on which platform-specific discovery path runs.
+func TestAttachManagerScanErrorSurfaced(t *testing.T) {
+	stderr := new(lockedBuffer)
+	mgr := wrapper.NewAttachManager(wrapper.AttachManagerConfig{
+		MachineID:    "scanerr-node",
+		ScanInterval: 30 * time.Millisecond,
+		ProcessLister: func(ctx context.Context) ([]wrapper.ProcessInfo, error) {
+			return nil, errors.New("simulated discovery failure")
+		},
+		Agents:         []config.AgentConfig{{ID: "agy", Alias: []string{"agy"}, Enabled: boolPtr(true)}},
+		IsProcessAlive: func(int) bool { return false },
+		Stderr:         stderr,
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mgr.Start(ctx)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for !strings.Contains(stderr.String(), "process scan error") && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	mgr.Stop()
+
+	if !strings.Contains(stderr.String(), "process scan error") {
+		t.Fatalf("discovery error was silently swallowed, stderr=%q", stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "simulated discovery failure") {
+		t.Fatalf("scan error must include the cause, stderr=%q", stderr.String())
+	}
+}
+
+func TestHelperPSFail(t *testing.T) {
+	if os.Getenv("AGENTPULSE_WANT_HELPER_PROCESS") != "1" {
+		return
+	}
+	fmt.Fprint(os.Stderr, "ps: simulated failure\n")
+	os.Exit(1)
+}
+
+func TestHelperPSGone(t *testing.T) {
+	if os.Getenv("AGENTPULSE_WANT_HELPER_PROCESS") != "1" {
+		return
+	}
+	os.Exit(1)
 }

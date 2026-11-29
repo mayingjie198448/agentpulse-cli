@@ -54,3 +54,8 @@ func SetIsolationHooksForTest(h IsolationHooks) func() {
 func PSListArgsForTest(pids []int) []string {
 	return psListArgs(normalizePIDs(pids))
 }
+
+// ListWithPSForTest exposes the targeted ps lister for testing.
+func ListWithPSForTest(ctx context.Context, pids []int) ([]ProcessInfo, error) {
+	return listWithPS(ctx, pids)
+}
