@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"regexp"
 	"runtime"
 	"strings"
@@ -17,6 +16,7 @@ import (
 	paho "github.com/eclipse/paho.mqtt.golang"
 	"github.com/mayingjie198448/agentpulse-cli/internal/config"
 	"github.com/mayingjie198448/agentpulse-cli/internal/model"
+	"github.com/mayingjie198448/agentpulse-cli/internal/safety"
 	"github.com/mayingjie198448/agentpulse-cli/internal/store/mqtt"
 )
 
@@ -30,13 +30,34 @@ type ListenerConfig struct {
 	MQTTClient                 paho.Client
 	Stub                       bool
 	DangerouslySkipPermissions bool
+	AuditPath                  string
+	RealHome                   string
+	SentinelPath               string
+	IsolationBackend           safety.Backend
 	Quiet                      bool
 	Stdout                     io.Writer
 	Stderr                     io.Writer
+	MaxConcurrentJobs          int
 	OnMQTTConnected            func()
 	OnListening                func(topic string)
 	OnJobStart                 func(job model.Job)
 	OnJobComplete              func(job model.Job, err error)
+
+	// Bare agent process attach options
+	DisableBareAttach      bool
+	AttachScanInterval     time.Duration
+	Agents                 []config.AgentConfig
+	ProcessLister          ProcessLister
+	IsProcessAlive         func(pid int) bool
+	ProcessExitChecker     func(pid int) (exitCode int, ok bool)
+	ReliableSuccessChecker func(pid int) bool
+	PIDAllowlist           []int
+	PIDFilter              func(pid int) bool
+	AgyLogDir              string
+	AgyBrainDir            string
+	OpenCodeLogDir         string
+	StartTimeResolver      func(pid int) time.Time
+	CwdResolver            func(pid int) string
 }
 
 var jobIDRegex = regexp.MustCompile(`"job_id"\s*:\s*"([^"]+)"`)
@@ -89,14 +110,16 @@ func (d *commandDeduplicator) SeenOrAdd(commandID string) bool {
 }
 
 // Listener is the background daemon that listens for dispatch commands over MQTT,
-// manages node heartbeats and LWT, and executes jobs serially via thin wrapper runs.
+// manages node heartbeats and LWT, and executes jobs concurrently up to MaxConcurrentJobs.
 //
 // Concurrency design:
-// Jobs are queued and executed serially (one job at a time) to prevent resource contention
-// and conflicting workspace file mutations across autonomous agent invocations.
+// By default MaxConcurrentJobs is 1 for backwards compatibility. When configured > 1,
+// multiple jobs can execute concurrently in isolated worker goroutines. Additional incoming
+// jobs remain in QUEUED status in the dispatch buffer until a concurrency slot becomes available.
 type Listener struct {
 	cfg        ListenerConfig
 	mu         sync.Mutex
+	logMu      sync.Mutex
 	machine    model.Machine
 	mqttClient paho.Client
 	ownsMQTT   bool
@@ -104,12 +127,16 @@ type Listener struct {
 	stopped    atomic.Bool
 	stopCh     chan struct{}
 
-	executingJob atomic.Bool
-	dedup        *commandDeduplicator
+	runningJobs atomic.Int32
+	dedup       *commandDeduplicator
 
 	heartbeatRunning bool
 	stopHeartbeat    chan struct{}
 	heartbeatDone    chan struct{}
+
+	attachMgr    *AttachManager
+	pidsMu       sync.Mutex
+	dispatchPIDs map[int]bool
 }
 
 // NewListener initializes a new Listener instance.
@@ -127,6 +154,9 @@ func NewListener(cfg ListenerConfig) (*Listener, error) {
 	}
 	if cfg.StatusFile == "" {
 		cfg.StatusFile = DefaultStatusFile
+	}
+	if cfg.MaxConcurrentJobs <= 0 {
+		cfg.MaxConcurrentJobs = 1
 	}
 	if cfg.Stdout == nil {
 		cfg.Stdout = os.Stdout
@@ -146,7 +176,7 @@ func NewListener(cfg ListenerConfig) (*Listener, error) {
 		JobCount:      0,
 	}
 
-	return &Listener{
+	l := &Listener{
 		cfg:           cfg,
 		machine:       machine,
 		dispatchCh:    make(chan model.DispatchCommand, 64),
@@ -154,14 +184,66 @@ func NewListener(cfg ListenerConfig) (*Listener, error) {
 		stopHeartbeat: make(chan struct{}),
 		heartbeatDone: make(chan struct{}),
 		dedup:         newCommandDeduplicator(15 * time.Minute),
-	}, nil
+		dispatchPIDs:  make(map[int]bool),
+	}
+
+	if !cfg.DisableBareAttach {
+		agents := cfg.Agents
+		if len(agents) == 0 {
+			if fileCfg, err := config.LoadConfig(""); err == nil && len(fileCfg.Agents) > 0 {
+				agents = fileCfg.Agents
+			} else {
+				agents = config.DefaultAgents()
+			}
+		}
+
+		attachCfg := AttachManagerConfig{
+			MachineID:              cfg.MachineID,
+			Agents:                 agents,
+			ScanInterval:           cfg.AttachScanInterval,
+			ProcessLister:          cfg.ProcessLister,
+			IsProcessAlive:         cfg.IsProcessAlive,
+			ProcessExitChecker:     cfg.ProcessExitChecker,
+			ReliableSuccessChecker: cfg.ReliableSuccessChecker,
+			PIDAllowlist:           cfg.PIDAllowlist,
+			PIDFilter:              cfg.PIDFilter,
+			AgyLogDir:              cfg.AgyLogDir,
+			AgyBrainDir:            cfg.AgyBrainDir,
+			OpenCodeLogDir:         cfg.OpenCodeLogDir,
+			StatusFile:             cfg.StatusFile,
+			Quiet:                  cfg.Quiet,
+			Stdout:                 cfg.Stdout,
+			Stderr:                 cfg.Stderr,
+			StartTimeResolver:      cfg.StartTimeResolver,
+			CwdResolver:            cfg.CwdResolver,
+			IsDispatchPID: func(pid int) bool {
+				l.pidsMu.Lock()
+				defer l.pidsMu.Unlock()
+				return l.dispatchPIDs[pid]
+			},
+			OnJobCountChange: func() {
+				l.mu.Lock()
+				l.machine.JobCount = l.currentJobCount()
+				l.mu.Unlock()
+				l.publishMachineStatus()
+			},
+		}
+		l.attachMgr = NewAttachManager(attachCfg)
+	}
+
+	return l, nil
 }
 
-// currentJobCount returns the number of currently running jobs (0 or 1) + jobs queued in dispatchCh.
+// AttachManager returns the listener's bare process attach manager instance, if enabled.
+func (l *Listener) AttachManager() *AttachManager {
+	return l.attachMgr
+}
+
+// currentJobCount returns the number of currently running jobs + jobs queued in dispatchCh + bare attached jobs.
 func (l *Listener) currentJobCount() int {
-	count := len(l.dispatchCh)
-	if l.executingJob.Load() {
-		count++
+	count := len(l.dispatchCh) + int(l.runningJobs.Load())
+	if l.attachMgr != nil {
+		count += l.attachMgr.ActiveCount()
 	}
 	return count
 }
@@ -182,18 +264,37 @@ func (l *Listener) publishJobQueued(cmd model.DispatchCommand) {
 			cmdStr = cmdStr + " " + strings.Join(cmd.Args, " ")
 		}
 	}
-	job := model.Job{
-		ID:        cmd.JobID,
-		MachineID: l.cfg.MachineID,
-		Engine:    cmd.Engine,
-		Status:    model.StatusQueued,
-		Progress:  0.0,
-		Cwd:       cmd.Cwd,
-		Command:   cmdStr,
-		Title:     cmd.Title,
-		StartedAt: now,
-		UpdatedAt: now,
+	title := cmd.Title
+	if title == "" && cmdStr != "" {
+		title = InferTitle(cmd.Args, cmdStr)
 	}
+	repo := cmd.Repo
+	project := cmd.Project
+	if repo == "" && project == "" && cmd.Cwd != "" {
+		repo, project = InferRepoAndProject(cmd.Cwd)
+	} else if repo == "" {
+		repo = project
+	} else if project == "" {
+		project = repo
+	}
+
+	job := model.Job{
+		ID:          cmd.JobID,
+		MachineID:   l.cfg.MachineID,
+		Engine:      cmd.Engine,
+		Status:      model.StatusQueued,
+		Progress:    0.0,
+		Cwd:         cmd.Cwd,
+		Command:     cmdStr,
+		Title:       title,
+		Repo:        repo,
+		Project:     project,
+		Prompt:      cmd.Prompt,
+		RequestedBy: cmd.RequestedBy,
+		StartedAt:   now,
+		UpdatedAt:   now,
+	}
+	job = SanitizeJob(job)
 	topic := mqtt.JobStatusTopic(l.cfg.MachineID, cmd.JobID)
 	data, err := json.Marshal(job)
 	if err != nil {
@@ -203,26 +304,54 @@ func (l *Listener) publishJobQueued(cmd model.DispatchCommand) {
 	token.WaitTimeout(2 * time.Second)
 }
 
-func (l *Listener) publishJobFailed(jobID string, engine model.EngineType, cwd, command, title, errMsg string) {
-	if l.mqttClient == nil || !l.mqttClient.IsConnected() || jobID == "" {
+func (l *Listener) publishJobFailed(cmd model.DispatchCommand, errMsg string) {
+	if l.mqttClient == nil || !l.mqttClient.IsConnected() || cmd.JobID == "" {
 		return
 	}
 	now := time.Now().UTC()
+	cmdStr := strings.TrimSpace(cmd.Command)
+	if len(cmd.Args) > 0 {
+		if cmdStr == "" {
+			cmdStr = strings.Join(cmd.Args, " ")
+		} else {
+			cmdStr = cmdStr + " " + strings.Join(cmd.Args, " ")
+		}
+	}
+	title := cmd.Title
+	if title == "" && cmdStr != "" {
+		title = InferTitle(cmd.Args, cmdStr)
+	}
+	repo := cmd.Repo
+	project := cmd.Project
+	if repo == "" && project == "" && cmd.Cwd != "" {
+		repo, project = InferRepoAndProject(cmd.Cwd)
+	} else if repo == "" {
+		repo = project
+	} else if project == "" {
+		project = repo
+	}
+
 	job := model.Job{
-		ID:          jobID,
+		ID:          cmd.JobID,
 		MachineID:   l.cfg.MachineID,
-		Engine:      engine,
+		Engine:      cmd.Engine,
 		Status:      model.StatusFailed,
 		Progress:    0.0,
-		Cwd:         cwd,
-		Command:     command,
+		Cwd:         cmd.Cwd,
+		Command:     cmdStr,
 		Title:       title,
+		Repo:        repo,
+		Project:     project,
+		Prompt:      cmd.Prompt,
+		RequestedBy: cmd.RequestedBy,
 		StartedAt:   now,
 		UpdatedAt:   now,
+		EndedAt:     now,
 		DurationStr: "0s",
 		Error:       errMsg,
 	}
-	topic := mqtt.JobStatusTopic(l.cfg.MachineID, jobID)
+	job = SanitizeJob(job)
+	topic := mqtt.JobStatusTopic(l.cfg.MachineID, cmd.JobID)
 	data, err := json.Marshal(job)
 	if err != nil {
 		return
@@ -241,8 +370,6 @@ func (l *Listener) onConnect(c paho.Client) {
 		l.logError(fmt.Sprintf("[agentpulse listener] subscription timed out for topic %s on (re)connect", dispatchTopic))
 	} else if err := token.Error(); err != nil {
 		l.logError(fmt.Sprintf("[agentpulse listener] subscription failed for topic %s on (re)connect: %v", dispatchTopic, err))
-	} else if l.cfg.OnListening != nil {
-		l.cfg.OnListening(dispatchTopic)
 	}
 
 	l.mu.Lock()
@@ -274,6 +401,10 @@ func (l *Listener) Run(ctx context.Context) (runErr error) {
 	}
 
 	defer func() {
+		if l.attachMgr != nil {
+			l.attachMgr.Stop()
+		}
+
 		l.stopHeartbeatLoop()
 
 		// Publish final offline status
@@ -294,6 +425,11 @@ func (l *Listener) Run(ctx context.Context) (runErr error) {
 	// Publish initial online status
 	l.publishMachineStatus()
 
+	if l.attachMgr != nil {
+		l.attachMgr.SetMQTTClient(l.mqttClient)
+		l.attachMgr.Start(ctx)
+	}
+
 	// Start periodic heartbeat loop
 	l.startHeartbeatLoop()
 
@@ -311,24 +447,32 @@ func (l *Listener) Run(ctx context.Context) (runErr error) {
 		l.cfg.OnListening(dispatchTopic)
 	}
 
-	// Worker loop: process incoming dispatch commands serially
-	workerDone := make(chan struct{})
-	go func() {
-		defer close(workerDone)
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-l.stopCh:
-				return
-			case cmd, ok := <-l.dispatchCh:
-				if !ok {
+	// Worker pool: process incoming dispatch commands concurrently up to MaxConcurrentJobs
+	concurrency := l.cfg.MaxConcurrentJobs
+	if concurrency <= 0 {
+		concurrency = 1
+	}
+
+	var workerWg sync.WaitGroup
+	for i := 0; i < concurrency; i++ {
+		workerWg.Add(1)
+		go func() {
+			defer workerWg.Done()
+			for {
+				select {
+				case <-ctx.Done():
 					return
+				case <-l.stopCh:
+					return
+				case cmd, ok := <-l.dispatchCh:
+					if !ok {
+						return
+					}
+					l.executeJob(ctx, cmd)
 				}
-				l.executeJob(ctx, cmd)
 			}
-		}
-	}()
+		}()
+	}
 
 	select {
 	case <-ctx.Done():
@@ -338,7 +482,7 @@ func (l *Listener) Run(ctx context.Context) (runErr error) {
 	}
 
 	l.stopped.Store(true)
-	<-workerDone
+	workerWg.Wait()
 
 	return runErr
 }
@@ -347,6 +491,9 @@ func (l *Listener) Run(ctx context.Context) (runErr error) {
 func (l *Listener) Stop() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.attachMgr != nil {
+		l.attachMgr.Stop()
+	}
 	select {
 	case <-l.stopCh:
 	default:
@@ -428,7 +575,7 @@ func (l *Listener) handleDispatchMessage(_ paho.Client, msg paho.Message) {
 		l.logError(fmt.Sprintf("[agentpulse listener] rejected malformed dispatch payload: %v", err))
 		jobID := extractJobIDFromPayload(msg.Payload())
 		if jobID != "" {
-			l.publishJobFailed(jobID, "", "", "", "", fmt.Sprintf("rejected malformed dispatch payload: %v", err))
+			l.publishJobFailed(model.DispatchCommand{JobID: jobID}, fmt.Sprintf("rejected malformed dispatch payload: %v", err))
 		}
 		return
 	}
@@ -438,7 +585,7 @@ func (l *Listener) handleDispatchMessage(_ paho.Client, msg paho.Message) {
 		errMsg := "rejected invalid dispatch: command is empty"
 		l.logError("[agentpulse listener] " + errMsg)
 		if cmd.JobID != "" {
-			l.publishJobFailed(cmd.JobID, cmd.Engine, cmd.Cwd, "", cmd.Title, errMsg)
+			l.publishJobFailed(cmd, errMsg)
 		}
 		return
 	}
@@ -474,7 +621,7 @@ func (l *Listener) handleDispatchMessage(_ paho.Client, msg paho.Message) {
 		errMsg := fmt.Sprintf("rejected dispatch: serial execution queue is full (64) for command %s", cmd.CommandID)
 		l.logError(fmt.Sprintf("[agentpulse listener] %s", errMsg))
 		if cmd.JobID != "" {
-			l.publishJobFailed(cmd.JobID, cmd.Engine, cmd.Cwd, cmd.Command, cmd.Title, errMsg)
+			l.publishJobFailed(cmd, errMsg)
 		}
 	}
 }
@@ -489,18 +636,10 @@ func (l *Listener) executeJob(ctx context.Context, cmd model.DispatchCommand) {
 			args[0] = resolved
 		}
 	}
-	if l.cfg.DangerouslySkipPermissions && len(args) > 0 && filepath.Base(args[0]) == "agy" {
-		hasPerm := false
-		for _, a := range args {
-			if a == "--dangerously-skip-permissions" {
-				hasPerm = true
-				break
-			}
-		}
-		if !hasPerm {
-			args = append([]string{args[0], "--dangerously-skip-permissions"}, args[1:]...)
-		}
-	}
+	// Danger flags are not injected on this MQTT path. wrapper.Run reaches
+	// safety.Prepare, which is the shared gate for listener, wrap, and helpers.
+	// An explicit opt-in (this listener's flag, or a flag already on argv)
+	// starts only after a fresh isolation probe. There is no bare retry.
 
 	jobCtx, jobCancel := context.WithCancel(ctx)
 	defer jobCancel()
@@ -520,8 +659,7 @@ func (l *Listener) executeJob(ctx context.Context, cmd model.DispatchCommand) {
 		jobCtx = timeoutCtx
 	}
 
-	l.executingJob.Store(true)
-	defer l.executingJob.Store(false)
+	l.runningJobs.Add(1)
 
 	// Update machine job count (running + queued)
 	l.mu.Lock()
@@ -541,6 +679,10 @@ func (l *Listener) executeJob(ctx context.Context, cmd model.DispatchCommand) {
 		JobID:             cmd.JobID,
 		Engine:            cmd.Engine,
 		Title:             cmd.Title,
+		Repo:              cmd.Repo,
+		Project:           cmd.Project,
+		Prompt:            cmd.Prompt,
+		RequestedBy:       cmd.RequestedBy,
 		Args:              args,
 		Cwd:               cmd.Cwd,
 		Env:               cmd.Env,
@@ -550,6 +692,11 @@ func (l *Listener) executeJob(ctx context.Context, cmd model.DispatchCommand) {
 		MirrorStdout:      l.cfg.Stdout,
 		MirrorStderr:      l.cfg.Stderr,
 		Stub:              l.cfg.Stub,
+		ExplicitDanger:    l.cfg.DangerouslySkipPermissions,
+		AuditPath:         l.cfg.AuditPath,
+		RealHome:          l.cfg.RealHome,
+		SentinelPath:      l.cfg.SentinelPath,
+		IsolationBackend:  l.cfg.IsolationBackend,
 		Quiet:             l.cfg.Quiet,
 		KeepMachineOnline: true,
 		StartedAt:         now,
@@ -558,12 +705,19 @@ func (l *Listener) executeJob(ctx context.Context, cmd model.DispatchCommand) {
 				l.log(fmt.Sprintf("[agentpulse listener] executing: %s", cmdStr))
 			}
 		},
+		OnProcessStart: func(pid int) {
+			l.pidsMu.Lock()
+			l.dispatchPIDs[pid] = true
+			l.pidsMu.Unlock()
+		},
 	})
 	if err != nil {
 		l.logError(fmt.Sprintf("[agentpulse listener] failed to initialize wrapper for job %s: %v", cmd.JobID, err))
-		l.executingJob.Store(false)
+		l.publishJobFailed(cmd, fmt.Sprintf("failed to initialize wrapper: %v", err))
+		l.runningJobs.Add(-1)
 		l.mu.Lock()
 		l.machine.JobCount = l.currentJobCount()
+		l.machine.LastHeartbeat = time.Now().UTC()
 		l.mu.Unlock()
 		l.publishMachineStatus()
 		return
@@ -575,17 +729,22 @@ func (l *Listener) executeJob(ctx context.Context, cmd model.DispatchCommand) {
 
 	runErr := w.Run(jobCtx)
 
-	if l.cfg.OnJobComplete != nil {
-		l.cfg.OnJobComplete(w.Job(), runErr)
+	if pid := w.PID(); pid > 0 {
+		l.pidsMu.Lock()
+		delete(l.dispatchPIDs, pid)
+		l.pidsMu.Unlock()
 	}
 
-	// Update machine job count based on remaining queue
-	l.executingJob.Store(false)
+	l.runningJobs.Add(-1)
 	l.mu.Lock()
 	l.machine.JobCount = l.currentJobCount()
 	l.machine.LastHeartbeat = time.Now().UTC()
 	l.mu.Unlock()
 	l.publishMachineStatus()
+
+	if l.cfg.OnJobComplete != nil {
+		l.cfg.OnJobComplete(w.Job(), runErr)
+	}
 
 	if !l.cfg.Quiet {
 		if runErr == nil {
@@ -669,12 +828,16 @@ func (l *Listener) publishMachineStatus() {
 
 func (l *Listener) log(msg string) {
 	if l.cfg.Stdout != nil {
+		l.logMu.Lock()
+		defer l.logMu.Unlock()
 		fmt.Fprintln(l.cfg.Stdout, msg)
 	}
 }
 
 func (l *Listener) logError(msg string) {
 	if l.cfg.Stderr != nil {
+		l.logMu.Lock()
+		defer l.logMu.Unlock()
 		fmt.Fprintln(l.cfg.Stderr, msg)
 	}
 }
